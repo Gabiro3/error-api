@@ -1,0 +1,55 @@
+name: logvault
+services:
+  mongo:
+    image: mongo:7.0
+    ports:
+      - '127.0.0.1:27017:27017'
+    volumes:
+      - mongo-data:/data/db
+      - ./seed:/seed:ro
+      - ./seed/10-restore.sh:/docker-entrypoint-initdb.d/10-restore.sh:ro
+      - ./scripts:/scripts:ro
+      - backups:/backup
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', 'db.adminCommand({ ping: 1 }).ok']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+  schema-gate:
+    build: ./api
+    entrypoint: ['node', 'dist/gate.js']
+    environment:
+      MONGO_URL: mongodb://mongo:27017/logvault
+      GATE_MIN_RECORDS: '50000'
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: 'no'
+  api:
+    build: ./api
+    ports:
+      - '3000:3000'
+    environment:
+      MONGO_URL: mongodb://mongo:27017/logvault
+      PORT: '3000'
+    depends_on:
+      schema-gate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/health']
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+  log-shipper:
+    build: ./shipper
+    environment:
+      API_URL: http://api:3000
+      INTERVAL_MS: '10000'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: always
+volumes:
+  mongo-data:
+  backups:
