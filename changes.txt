@@ -1,0 +1,402 @@
+LOGTVAULT — CUE SHEET (recording order)
+Copy only the lines between COPY START and COPY END. Then go to the next step.
+Step numbers match INCIDENT.md exactly. If a step is not here, it is GUI-only:
+nothing to copy, just follow the script.
+
+################################################################
+STEP 1  ·  Docker Desktop > Terminal
+WHY: reproduce the port conflict before changing anything.
+################################################################
+COPY START
+docker compose up -d
+COPY END
+
+
+################################################################
+STEP 1b  ·  Docker Desktop > Terminal  (after stopping the legacy container)
+WHY: show the next failure now that port 3000 is free.
+################################################################
+COPY START
+docker compose up -d
+COPY END
+
+
+################################################################
+STEP 2  ·  VS Code > docker-compose.yml
+DO: select the whole file, paste this over it, save with Ctrl/Cmd+S.
+WHY: re-sequence startup so the api waits for a healthy mongo.
+EXPECT: Compose warns that the version key is obsolete. Leave it.
+################################################################
+COPY START
+version: '3.9'
+name: logvault
+services:
+  mongo:
+    image: mongo:7.0
+    ports:
+      - '127.0.0.1:27017:27017'
+    volumes:
+      - mongo-data:/data/db
+      - ./seed:/seed:ro
+      - ./seed/10-restore.sh:/docker-entrypoint-initdb.d/10-restore.sh:ro
+      - ./scripts:/scripts:ro
+      - backups:/backup
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', 'db.adminCommand({ ping: 1 }).ok']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+  api:
+    build: ./api
+    ports:
+      - '3000:3000'
+    environment:
+      MONGO_URL: mongodb://mongo:27017/logvault
+      PORT: '3000'
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/health']
+      interval: 5s
+      retries: 10
+    restart: always
+  log-shipper:
+    build: ./shipper
+    environment:
+      API_URL: http://api:3000
+      INTERVAL_MS: '10000'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: always
+volumes:
+  mongo-data:
+  backups:
+COPY END
+
+
+################################################################
+STEP 3  ·  Docker Desktop > Terminal
+WHY: confirm mongo becomes Healthy before the api starts, then expose
+the next failure (E11000) in the api logs.
+################################################################
+COPY START
+docker compose up -d
+COPY END
+
+
+################################################################
+STEP 4  ·  MongoDB Compass
+Paste these in order. Each block says what the screen should read.
+################################################################
+
+--- 4a. New Connection screen > connection string field -------------
+EXPECT: connects to the logvault database.
+COPY START
+mongodb://localhost:27017/logvault
+COPY END
+
+--- 4b. Documents tab > filter bar > Find ---------------------------
+EXPECT: 30,000 documents (the new shape).
+COPY START
+{ schemaVersion: 2 }
+COPY END
+
+--- 4c. Documents tab > filter bar > Find ---------------------------
+EXPECT: 20,500 documents (the old shape).
+COPY START
+{ schemaVersion: { $exists: false } }
+COPY END
+
+--- 4d. Aggregations tab > text view > Run --------------------------
+EXPECT: 500 (old records that already have a v2 twin).
+COPY START
+[{ $match: { schemaVersion: { $exists: false } } },
+ { $lookup: { from: 'logs', localField: '_id', foreignField: 'legacyId', as: 'twin' } },
+ { $match: { 'twin.0': { $exists: true } } },
+ { $count: 'v1WithV2Twin' }]
+COPY END
+
+--- 4e. Aggregations tab > text view > Run --------------------------
+EXPECT: empty result (zero mismatches between each pair).
+COPY START
+[{ $match: { schemaVersion: { $exists: false } } },
+ { $lookup: { from: 'logs', localField: '_id', foreignField: 'legacyId', as: 'twin' } },
+ { $unwind: '$twin' },
+ { $match: { $expr: { $or: [ { $ne: ['$msg', '$twin.message'] }, { $ne: ['$svc', '$twin.service'] } ] } } },
+ { $count: 'mismatched' }]
+COPY END
+
+--- 4f. Documents tab > filter bar > Find ---------------------------
+EXPECT: 40 documents with an unparseable timestamp.
+COPY START
+{ schemaVersion: { $exists: false }, ts: { $not: /^[0-9]{4}-[0-9]{2}-[0-9]{2}T/ } }
+COPY END
+
+--- 4g. Aggregations tab > text view > Run --------------------------
+EXPECT: 5 rows; idDate falls between January and June 2024.
+COPY START
+[{ $match: { schemaVersion: { $exists: false }, ts: { $not: /^[0-9]{4}-[0-9]{2}-[0-9]{2}T/ } } },
+ { $project: { ts: 1, idDate: { $toDate: '$_id' } } },
+ { $limit: 5 }]
+COPY END
+
+
+################################################################
+STEP 5  ·  VS Code > scripts/repair-logs.js
+DO: select the whole file, paste this over it, save with Ctrl/Cmd+S.
+WHY: replace the unsafe draft with a guarded, reversible repair.
+EXPECT: twins removed 500, converted 20,000, after 50,000,
+legacyLeft 0, fallbackTimestamps 40.
+################################################################
+COPY START
+const logs = db.getSiblingDB('logvault').logs;
+
+const before = logs.countDocuments({});
+if (before !== 50500) throw new Error('Unexpected starting count ' + before + ', re-measure first');
+
+const twinIds = logs.distinct('legacyId', { schemaVersion: 2 });
+const del = logs.deleteMany({ _id: { $in: twinIds }, schemaVersion: { $exists: false } });
+print('twins removed: ' + del.deletedCount);
+if (del.deletedCount !== 500) throw new Error('Expected 500 twins, got ' + del.deletedCount);
+
+const conv = logs.updateMany({ schemaVersion: { $exists: false } }, [
+  { $set: {
+      schemaVersion: 2,
+      legacyId: '$_id',
+      timestamp: { $dateFromString: { dateString: '$ts', onError: null, onNull: null } },
+      level: { $switch: { branches: [
+        { case: { $eq: ['$lvl', 'ERR'] }, then: 'error' },
+        { case: { $eq: ['$lvl', 'WRN'] }, then: 'warn' },
+        { case: { $eq: ['$lvl', 'INF'] }, then: 'info' },
+        { case: { $eq: ['$lvl', 'DBG'] }, then: 'debug' } ] } },
+      message: '$msg',
+      service: '$svc',
+      meta: { $ifNull: ['$ctx', {}] } } },
+  { $set: {
+      'meta.timestampSource': { $cond: [{ $eq: ['$timestamp', null] }, 'objectid-fallback', 'original'] },
+      'meta.legacyTs': { $cond: [{ $eq: ['$timestamp', null] }, '$ts', '$$REMOVE'] } } },
+  { $set: { timestamp: { $ifNull: ['$timestamp', { $toDate: '$_id' }] } } },
+  { $unset: ['ts', 'lvl', 'msg', 'svc', 'ctx'] },
+]);
+print('converted: ' + conv.modifiedCount);
+if (conv.modifiedCount !== 20000) throw new Error('Expected 20000 conversions, got ' + conv.modifiedCount);
+
+const after = logs.countDocuments({});
+const left = logs.countDocuments({ schemaVersion: { $ne: 2 } });
+const fallback = logs.countDocuments({ 'meta.timestampSource': 'objectid-fallback' });
+print('before=' + before + ' after=' + after + ' legacyLeft=' + left + ' fallbackTimestamps=' + fallback);
+if (after !== 50000 || left !== 0 || fallback !== 40) throw new Error('Reconciliation failed');
+
+db.getSiblingDB('logvault').ops_reports.insertOne({ kind: 'logs-v2-repair', at: new Date(), before, twinsRemoved: del.deletedCount, converted: conv.modifiedCount, fallbackTimestamps: fallback, after });
+COPY END
+
+
+################################################################
+STEP 6a  ·  VS Code > api/src > New File > gate.ts
+DO: create the file, paste this in, save with Ctrl/Cmd+S.
+WHY: one-shot schema gate; the Dockerfile compiles it to dist/gate.js.
+################################################################
+COPY START
+import { MongoClient, Collection } from 'mongodb';
+
+type Outcome = { ok: boolean; value: number; expected: string };
+type Check = { id: string; name: string; run: (logs: Collection) => Promise<Outcome> };
+
+const MIN = Number(process.env.GATE_MIN_RECORDS ?? '0');
+
+const checks: Check[] = [
+  { id: 'C1', name: 'record floor', run: async (l) => { const n = await l.countDocuments({}); return { ok: n >= MIN, value: n, expected: '>= ' + MIN }; } },
+  { id: 'C2', name: 'documents not schemaVersion 2', run: async (l) => { const n = await l.countDocuments({ schemaVersion: { $ne: 2 } }); return { ok: n === 0, value: n, expected: '0' }; } },
+  { id: 'C3', name: 'timestamp not a Date', run: async (l) => { const n = await l.countDocuments({ timestamp: { $not: { $type: 'date' } } }); return { ok: n === 0, value: n, expected: '0' }; } },
+  { id: 'C4', name: 'duplicate legacyId groups', run: async (l) => { const r = await l.aggregate([ { $match: { legacyId: { $exists: true } } }, { $group: { _id: '$legacyId', n: { $sum: 1 } } }, { $match: { n: { $gt: 1 } } }, { $count: 'dups' } ]).toArray(); const n = r[0]?.dups ?? 0; return { ok: n === 0, value: n, expected: '0' }; } },
+  { id: 'C5', name: 'unique legacyId index present', run: async (l) => { const idx = await l.indexes(); const has = idx.some((i) => i.name === 'legacyId_1' && i.unique === true); return { ok: has, value: has ? 1 : 0, expected: '1' }; } },
+];
+
+async function main(): Promise<number> {
+  const client = new MongoClient(process.env.MONGO_URL ?? 'mongodb://mongo:27017/logvault', { serverSelectionTimeoutMS: 5000 });
+  try { await client.connect(); } catch (e) { console.error('GATE ERROR cannot connect: ' + (e as Error).message); return 2; }
+  const logs = client.db().collection('logs');
+  const out: Record<string, Outcome> = {};
+  for (const c of checks) {
+    const r = await c.run(logs);
+    out[c.id] = r;
+    console.log((r.ok ? 'PASS ' : 'FAIL ') + c.id + ' ' + c.name + ': ' + r.value + ' (expected ' + r.expected + ')');
+  }
+  const failed = Object.values(out).filter((r) => !r.ok).length;
+  console.log('GATE_SUMMARY ' + JSON.stringify({ at: new Date().toISOString(), failed, results: out }));
+  await client.close();
+  return failed === 0 ? 0 : 1;
+}
+
+main().then((code) => process.exit(code));
+COPY END
+
+
+################################################################
+STEP 6b  ·  VS Code > docker-compose.yml
+DO: select the whole file, paste this final version over it, save.
+WHY: add the schema-gate service, make the api wait for it,
+and change the api restart policy to unless-stopped.
+################################################################
+COPY START
+version: '3.9'
+name: logvault
+services:
+  mongo:
+    image: mongo:7.0
+    ports:
+      - '127.0.0.1:27017:27017'
+    volumes:
+      - mongo-data:/data/db
+      - ./seed:/seed:ro
+      - ./seed/10-restore.sh:/docker-entrypoint-initdb.d/10-restore.sh:ro
+      - ./scripts:/scripts:ro
+      - backups:/backup
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', 'db.adminCommand({ ping: 1 }).ok']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+  schema-gate:
+    build: ./api
+    entrypoint: ['node', 'dist/gate.js']
+    environment:
+      MONGO_URL: mongodb://mongo:27017/logvault
+      GATE_MIN_RECORDS: '50000'
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: 'no'
+  api:
+    build: ./api
+    ports:
+      - '3000:3000'
+    environment:
+      MONGO_URL: mongodb://mongo:27017/logvault
+      PORT: '3000'
+    depends_on:
+      mongo:
+        condition: service_healthy
+      schema-gate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/health']
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+  log-shipper:
+    build: ./shipper
+    environment:
+      API_URL: http://api:3000
+      INTERVAL_MS: '10000'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: always
+volumes:
+  mongo-data:
+  backups:
+COPY END
+
+
+################################################################
+STEP 7  ·  Docker Desktop > Terminal
+WHY: rebuild so the new gate code is inside the image.
+EXPECT: schema-gate Exited red, code 1; api and shipper not running.
+################################################################
+COPY START
+docker compose up -d --build
+COPY END
+
+
+################################################################
+STEP 8  ·  Docker Desktop > mongo container > Exec tab
+Run these in order. (Exec is a terminal inside the mongo container.)
+################################################################
+
+--- 8a. Backup ------------------------------------------------------
+EXPECT: wrote 50,500 documents.
+COPY START
+mongodump --uri=mongodb://localhost:27017/logvault --archive=/backup/pre-repair-$(date +%F).archive.gz --gzip
+COPY END
+
+--- 8b. Verify the backup file --------------------------------------
+EXPECT: the archive is listed with a real size.
+COPY START
+ls -lh /backup
+COPY END
+
+--- 8c. Rollback — SAY IT, DO NOT RUN IT ----------------------------
+(Use the date from the archive name printed by ls -lh.)
+COPY START
+mongorestore --uri=mongodb://localhost:27017 --gzip --drop --archive=/backup/pre-repair-YYYY-MM-DD.archive.gz
+COPY END
+
+--- 8d. Run the repair ----------------------------------------------
+EXPECT: twins removed 500, converted 20,000, before=50500 after=50000,
+legacyLeft=0, fallbackTimestamps=40.
+COPY START
+mongosh mongodb://localhost:27017/logvault /scripts/repair-logs.js
+COPY END
+
+
+################################################################
+STEP 9  ·  MongoDB Compass
+Refresh the document count first. Paste these in order.
+################################################################
+
+--- 9a. Documents tab > filter bar > Find ---------------------------
+EXPECT: 0 documents not in the new schema.
+COPY START
+{ schemaVersion: { $ne: 2 } }
+COPY END
+
+--- 9b. Documents tab > filter bar > Find ---------------------------
+EXPECT: 40 fallback timestamps; expand one to see the real date
+and the original bad value kept in meta.
+COPY START
+{ 'meta.timestampSource': 'objectid-fallback' }
+COPY END
+
+
+################################################################
+STEP 10  ·  Docker Desktop > Terminal
+################################################################
+
+--- 10a. Clean stop (no volumes flag) -------------------------------
+WHY: keep the repaired data; removing the volume would restore the seed.
+COPY START
+docker compose down
+COPY END
+
+--- 10b. Clean start ------------------------------------------------
+EXPECT: mongo Healthy, schema-gate Exited green (0), api Healthy,
+shipper Running, nothing Restarting.
+COPY START
+docker compose up -d
+COPY END
+
+--- 10c. Stats endpoint ---------------------------------------------
+EXPECT: legacy 0, total at least 50,000.
+COPY START
+curl -s localhost:3000/stats
+COPY END
+
+--- 10d. Wait about 20 seconds, then run 10c again -------------------
+EXPECT: the total has climbed (the shipper keeps writing).
+COPY START
+curl -s localhost:3000/stats
+COPY END
+
+
+################################################################
+EPILOGUE  ·  VS Code Source Control, then Terminal
+Stage and commit in the Source Control panel. Then tag here.
+################################################################
+COPY START
+git tag stable-2
+COPY END
